@@ -1,0 +1,430 @@
+
+<!DOCTYPE html>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; image-rendering:pixelated; }
+  body { background:#000; display:flex; align-items:center; justify-content:center; min-height:400px; font-family:monospace; }
+  #gameCanvas { display:block; background:#000; cursor:default; }
+  .wrap { display:flex; flex-direction:column; align-items:center; gap:0; }
+  #clickHint { color:#555; font-size:11px; margin-top:6px; font-family:monospace; letter-spacing:0.05em; min-height:16px; }
+</style>
+
+<div class="wrap">
+  <canvas id="gameCanvas" width="480" height="320"></canvas>
+  <div id="clickHint">click / press Z to continue</div>
+</div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+// ── palette ──────────────────────────────────────────────────────────────────
+const C = {
+  black:'#000000', white:'#ffffff', grey:'#c0c0c0', darkgrey:'#404040',
+  floor:'#1a1a2e', floorLine:'#16213e',
+  friskSkin:'#f5c89a', friskHair:'#a0522d', friskShirt:'#4682b4',friskPants:'#8b4513',
+  sansHoodie:'#7ec8e3', sansPants:'#2c3e50', sansShoes:'#1a1a1a',
+  sansEye:'#ffffff', sansPupil:'#4fc3f7',
+  dialogBg:'#000000', dialogBorder:'#ffffff',
+  heartRed:'#ff3333',
+  yellow:'#ffff00',
+};
+
+// ── state ─────────────────────────────────────────────────────────────────────
+const S = {
+  phase: 'walk',      // walk | arrive | dialog | final
+  friskX: -30,
+  friskY: 210,
+  walkFrame: 0,
+  walkTick: 0,
+  sansX: 340,
+  sansY: 200,
+  sansBlink: 0,
+  sansBreath: 0,
+  dialogIndex: 0,
+  charIndex: 0,
+  charTick: 0,
+  textDone: false,
+  heartPulse: 0,
+  finalAlpha: 0,
+  starsAngle: 0,
+};
+
+const DIALOG = [
+  "alo...",
+  ".......",
+  "...........",
+  "se supone que debias responder, pero aun no sabemos \ncomo editar esa parte KSJDJKSD",
+  "bueno, tambien se supone que deberia estar papyrus \ny algun otro pero, ya fue suficiente con decirle a \ntobias zorro que tradujera esto.",
+  "el caso es que, alguien me comentó que hoy es tu \ncumpleaños (me pagó con una torta y a papyrus le dió \nun plato de pasta) y ese alguien te queria decir algo",
+];
+
+const FINAL_MSG = [
+  "¡Feliz cumpleaños, Nico!",
+  "Gracias por estar, por\n apoyar, por hacer\n y sobre todo por ser.",
+  "Espero sigas creciendo tanto como lo has hecho\ny espero algun dia pagarte..... 🎂",
+  "... tambien lo que te debo por lo de la moto XD",
+
+];
+
+// ── audio (Web Audio API) ─────────────────────────────────────────────────────
+let audioCtx = null;
+function getAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return audioCtx;
+}
+function beep(freq=440, dur=0.04, vol=0.08) {
+  try {
+    const ac = getAudio();
+    const o = ac.createOscillator();
+    const g = ac.createGain();
+    o.connect(g); g.connect(ac.destination);
+    o.type = 'square';
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.start(); o.stop(ac.currentTime + dur);
+  } catch(e) {}
+}
+function dialogBeep() { beep(220 + Math.random()*60, 0.045, 0.07); }
+
+// ── draw helpers ──────────────────────────────────────────────────────────────
+function px(x,y,w,h,color) { ctx.fillStyle=color; ctx.fillRect(x,y,w,h); }
+
+function drawBackground() {
+  // floor
+  ctx.fillStyle = C.floor;
+  ctx.fillRect(0, 240, 480, 80);
+  // floor lines
+  ctx.strokeStyle = C.floorLine;
+  ctx.lineWidth = 1;
+  for (let x = 0; x < 480; x += 40) {
+    ctx.beginPath(); ctx.moveTo(x,240); ctx.lineTo(x,320); ctx.stroke();
+  }
+  ctx.beginPath(); ctx.moveTo(0,260); ctx.lineTo(480,260); ctx.stroke();
+  // wall
+  ctx.fillStyle = '#0d0d1a';
+  ctx.fillRect(0, 0, 480, 240);
+  // subtle stars
+  ctx.fillStyle = '#ffffff';
+  const starPositions = [[40,30],[120,60],[200,20],[310,50],[400,35],[60,100],[380,90],[250,80],[150,130],[430,120]];
+  starPositions.forEach(([sx,sy]) => {
+    const twinkle = Math.sin(S.starsAngle + sx) * 0.4 + 0.6;
+    ctx.globalAlpha = twinkle * 0.4;
+    ctx.fillRect(sx, sy, 2, 2);
+  });
+  ctx.globalAlpha = 1;
+}
+
+// Frisk sprite (pixel art, 16×24 logical px, drawn at 2x = 32×48)
+function drawFrisk(x, y, frame) {
+  const sc = 2;
+  const f = frame % 4; // 0=idle,1=step1,2=idle,3=step2
+  // shadow
+  ctx.fillStyle='rgba(0,0,0,0.3)';
+  ctx.fillRect(x-8, y+44, 32, 6);
+
+  // legs
+  if(f===1){ px(x+4,y+36,8,10,C.friskPants); px(x+16,y+36,8,8,C.friskPants); }
+  else if(f===3){ px(x+4,y+36,8,8,C.friskPants); px(x+16,y+36,8,10,C.friskPants); }
+  else { px(x+4,y+38,8,8,C.friskPants); px(x+16,y+38,8,8,C.friskPants); }
+
+  // shoes
+  if(f===1){ px(x+2,y+44,10,6,C.black); px(x+16,y+42,10,6,C.black); }
+  else if(f===3){ px(x+2,y+42,10,6,C.black); px(x+16,y+44,10,6,C.black); }
+  else { px(x+2,y+44,10,6,C.black); px(x+16,y+44,10,6,C.black); }
+
+  // body / shirt
+  px(x+4, y+20, 24, 18, C.friskShirt);
+  // stripe
+  px(x+4, y+26, 24, 4, C.friskHair);
+
+  // arms
+  if(f===1||f===3){
+    const swing = (f===1)?4:-4;
+    px(x, y+20+swing, 6, 14, C.friskShirt);
+    px(x+26, y+20-swing, 6, 14, C.friskShirt);
+  } else {
+    px(x, y+20, 6, 14, C.friskShirt);
+    px(x+26, y+20, 6, 14, C.friskShirt);
+  }
+
+  // neck
+  px(x+12, y+16, 8, 6, C.friskSkin);
+
+  // head
+  px(x+6, y, 20, 18, C.friskSkin);
+
+  // hair
+  px(x+6, y, 20, 6, C.friskHair);
+  px(x+6, y+6, 4, 6, C.friskHair);
+
+  // eyes (just small dots)
+  px(x+10, y+8, 3, 3, C.black);
+  px(x+19, y+8, 3, 3, C.black);
+
+  // mouth
+  px(x+13, y+13, 6, 2, C.black);
+}
+
+// Sans sprite
+function drawSans(x, y) {
+  const breath = Math.sin(S.sansBreath)*2;
+  const sc = 1;
+  // shadow
+  ctx.fillStyle='rgba(0,0,0,0.3)';
+  ctx.fillRect(x-6, y+54, 44, 7);
+
+  // shoes
+  px(x+4, y+48, 14, 8, C.sansShoes);
+  px(x+22, y+48, 14, 8, C.sansShoes);
+
+  // pants
+  px(x+6, y+34, 10, 16, C.sansPants);
+  px(x+20, y+34, 10, 16, C.sansPants);
+
+  // hoodie body
+  px(x+2, y+18+breath, 32, 18, C.sansHoodie);
+
+  // hoodie pocket
+  px(x+8, y+24+breath, 20, 8, '#6ab4cc');
+
+  // hands (in pockets, little white blobs)
+  px(x+4, y+26+breath, 6, 6, C.white);
+  px(x+26, y+26+breath, 6, 6, C.white);
+
+  // neck
+  px(x+13, y+14+breath, 10, 6, C.white);
+
+  // head
+  px(x+4, y, 28, 20, C.white);
+
+  // eye whites / glow
+  const blink = (S.sansBlink > 0);
+  if(!blink) {
+    // left eye
+    px(x+8, y+7, 8, 6, '#000');
+    px(x+9, y+8, 6, 4, C.sansEye);
+    px(x+11, y+9, 3, 3, C.sansPupil);
+    // right eye
+    px(x+20, y+7, 8, 6, '#000');
+    px(x+21, y+8, 6, 4, C.sansEye);
+    px(x+23, y+9, 3, 3, C.sansPupil);
+  } else {
+    px(x+8, y+10, 8, 2, C.black);
+    px(x+20, y+10, 8, 2, C.black);
+  }
+
+  // smile
+  px(x+9, y+14, 2, 2, C.black);
+  px(x+11, y+15, 6, 2, C.black);
+  px(x+17, y+14, 2, 2, C.black);
+}
+
+function drawDialogBox(lines, charCount) {
+  const bx=20, by=230, bw=440, bh=80;
+  // box
+  ctx.fillStyle=C.dialogBg;
+  ctx.fillRect(bx,by,bw,bh);
+  ctx.strokeStyle=C.dialogBorder;
+  ctx.lineWidth=3;
+  ctx.strokeRect(bx,by,bw,bh);
+
+  // text - pixel font simulation
+  ctx.fillStyle=C.white;
+  ctx.font='bold 14px monospace';
+  ctx.textBaseline='top';
+
+  let full = lines;
+  // flatten to chars shown
+  let totalChars = 0;
+  let rendered = '';
+  for(let ch of full){
+    if(totalChars >= charCount) break;
+    rendered += ch;
+    totalChars++;
+  }
+
+  const linesRendered = rendered.split('\n');
+  linesRendered.forEach((line,i)=>{
+    ctx.fillText(line, bx+14, by+14+i*20);
+  });
+
+  // arrow blink if done
+  if(S.textDone){
+    const blink = Math.floor(Date.now()/500)%2;
+    if(blink){ ctx.fillStyle=C.white; ctx.fillText('▼', bx+bw-24, by+bh-22); }
+  }
+}
+
+function drawFinalScreen(alpha) {
+  ctx.globalAlpha = alpha;
+  // dark overlay
+  ctx.fillStyle='#000';
+  ctx.fillRect(0,0,480,320);
+
+  // heart
+  const pulse = Math.sin(S.heartPulse)*3;
+  ctx.fillStyle=C.heartRed;
+  const hx=240, hy=60+pulse, hs=18;
+  // simple pixel heart
+  const heart = [
+    [1,1,0,1,1],
+    [1,1,1,1,1],
+    [1,1,1,1,1],
+    [0,1,1,1,0],
+    [0,0,1,0,0],
+  ];
+  heart.forEach((row,ri)=>row.forEach((v,ci)=>{
+    if(v) ctx.fillRect(hx-hs+ci*hs/2, hy+ri*hs/2, hs/2, hs/2);
+  }));
+
+  // title
+  ctx.fillStyle=C.yellow;
+  ctx.font='bold 20px monospace';
+  ctx.textAlign='center';
+  ctx.fillText('* HAPPY BIRTHDAY *', 240, 110);
+
+  // messages
+  ctx.fillStyle=C.white;
+  ctx.font='14px monospace';
+  const fLines = FINAL_MSG[S.dialogIndex] ? FINAL_MSG[S.dialogIndex].split('\n') : [];
+  // show all final messages up to current
+  let yy = 145;
+  for(let mi=0; mi<=Math.min(S.dialogIndex, FINAL_MSG.length-1); mi++){
+    const msgLines = FINAL_MSG[mi].split('\n');
+    let charsToShow = (mi < S.dialogIndex) ? 9999 : S.charIndex;
+    let shown='', count=0;
+    for(let ch of FINAL_MSG[mi]){
+      if(count>=charsToShow) break;
+      shown+=ch; count++;
+    }
+    shown.split('\n').forEach(line=>{
+      ctx.fillText(line, 240, yy);
+      yy+=22;
+    });
+    yy+=6;
+  }
+
+  if(S.textDone && S.dialogIndex < FINAL_MSG.length-1){
+    const blink=Math.floor(Date.now()/500)%2;
+    if(blink){ ctx.fillStyle=C.white; ctx.font='14px monospace'; ctx.fillText('▼', 450, 300); }
+  }
+  if(S.textDone && S.dialogIndex===FINAL_MSG.length-2){
+    ctx.fillStyle='#aaaaaa';
+    ctx.font='11px monospace';
+    ctx.fillText('* con cariño *', 240, 295);
+  }
+
+  ctx.textAlign='left';
+  ctx.globalAlpha=1;
+}
+
+// ── main loop ─────────────────────────────────────────────────────────────────
+let lastTime=0;
+function loop(ts){
+  const dt = Math.min(ts-lastTime, 50);
+  lastTime=ts;
+
+  S.starsAngle += 0.02;
+  S.sansBreath += 0.04;
+  S.sansBlink = Math.max(0, S.sansBlink-1);
+  if(Math.random()<0.003) S.sansBlink=8;
+  S.heartPulse += 0.08;
+
+  if(S.phase==='walk'){
+    S.friskX += 1.5;
+    S.walkTick++;
+    if(S.walkTick>8){ S.walkTick=0; S.walkFrame++; }
+    if(S.friskX > S.sansX-80){
+      S.phase='arrive';
+      S.walkFrame=0;
+      S.charIndex=0; S.charTick=0; S.textDone=false;
+      setTimeout(()=>{ S.phase='dialog'; },600);
+    }
+  }
+
+  if(S.phase==='dialog'){
+    if(!S.textDone){
+      S.charTick++;
+      if(S.charTick>2){
+        S.charTick=0;
+        S.charIndex++;
+        const line = DIALOG[S.dialogIndex];
+        if(S.charIndex % 2 === 0) dialogBeep();
+        if(S.charIndex >= line.length) S.textDone=true;
+      }
+    }
+  }
+
+  if(S.phase==='final'){
+    S.finalAlpha = Math.min(1, S.finalAlpha+0.03);
+    if(!S.textDone){
+      S.charTick++;
+      if(S.charTick>2){
+        S.charTick=0;
+        S.charIndex++;
+        const msg = FINAL_MSG[S.dialogIndex] || '';
+        if(S.charIndex % 2 === 0) dialogBeep();
+        if(S.charIndex >= msg.length) S.textDone=true;
+      }
+    }
+  }
+
+  // ── draw ──
+  ctx.clearRect(0,0,480,320);
+
+  if(S.phase!=='final'){
+    drawBackground();
+    drawSans(S.sansX, S.sansY);
+    drawFrisk(S.friskX, S.friskY, S.phase==='walk'?S.walkFrame:0);
+
+    if(S.phase==='dialog'){
+      drawDialogBox(DIALOG[S.dialogIndex], S.charIndex);
+    }
+  } else {
+    drawBackground();
+    drawSans(S.sansX, S.sansY);
+    drawFrisk(S.friskX, S.friskY, 0);
+    drawFinalScreen(S.finalAlpha);
+  }
+
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(t=>{ lastTime=t; loop(t); });
+
+// ── input ─────────────────────────────────────────────────────────────────────
+function advance(){
+  if(S.phase==='dialog'){
+    if(!S.textDone){
+      // skip to end of current line
+      S.charIndex = DIALOG[S.dialogIndex].length;
+      S.textDone=true;
+      return;
+    }
+    S.dialogIndex++;
+    if(S.dialogIndex >= DIALOG.length){
+      S.phase='final';
+      S.dialogIndex=0;
+      S.charIndex=0;
+      S.charTick=0;
+      S.textDone=false;
+      return;
+    }
+    S.charIndex=0; S.charTick=0; S.textDone=false;
+  } else if(S.phase==='final'){
+    if(!S.textDone){
+      S.charIndex = (FINAL_MSG[S.dialogIndex]||'').length;
+      S.textDone=true;
+      return;
+    }
+    if(S.dialogIndex < FINAL_MSG.length-1){
+      S.dialogIndex++;
+      S.charIndex=0; S.charTick=0; S.textDone=false;
+    }
+  }
+}
+
+canvas.addEventListener('click', advance);
+document.addEventListener('keydown', e=>{ if(e.key==='z'||e.key==='Z'||e.key===' '||e.key==='Enter') advance(); });
+</script>
